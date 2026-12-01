@@ -44,7 +44,7 @@ Each sequence group is the native contract consumed by AutoFlow and H52Dicom:
 mag          XYZT (magnitude)
 flow         XYZT3 (velocity channels, cm/s)
 RR           cardiac interval in ms
-Resolution   three voxel sizes in mm
+Resolution   row spacing, column spacing, slice thickness (mm)
 VENC         three velocity-encoding values in cm/s
 VENCOrder    three directed labels such as RL, PA, FH
 SpatialOrder three directed spatial-axis labels derived from ImageOrientationPatient
@@ -59,5 +59,11 @@ private fields). `SpatialOrder` follows the source array axes and is inferred
 from DICOM orientation and slice positions. Geometry and standard patient,
 institution, scanner, and acquisition fields are retained in each sequence
 group for downstream conversion and audit.
+
+The first two array axes are the DICOM pixel row and column. For example,
+`PixelSpacing = [0.8, 1.6]` gives `Resolution[:2] = [0.8, 1.6]` in the H5.
+Earlier conversions reversed these values when reading top-level
+`PixelSpacing`. Reconvert affected non-square acquisitions from the source
+DICOM into a new H5 file.
 
 This script currently supports the majority of 4D flow DICOM formats from Siemens, Philips, GE, and UIH.

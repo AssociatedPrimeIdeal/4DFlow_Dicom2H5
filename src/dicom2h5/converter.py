@@ -89,11 +89,11 @@ def get_image_orientation_patient(ds):
 
 def get_resolution_from_ds(ds):
     if hasattr(ds, "PixelSpacing") and ds.PixelSpacing is not None:
-        pix_spacing_y, pix_spacing_x = ds.PixelSpacing
+        row_spacing, column_spacing = ds.PixelSpacing
         thickness = ds.SliceThickness if hasattr(ds, "SliceThickness") else None
         return (
-            float(pix_spacing_x),
-            float(pix_spacing_y),
+            float(row_spacing),
+            float(column_spacing),
             float(thickness) if thickness is not None else None,
         )
 
