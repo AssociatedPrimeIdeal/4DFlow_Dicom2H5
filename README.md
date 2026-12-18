@@ -66,4 +66,9 @@ Earlier conversions reversed these values when reading top-level
 `PixelSpacing`. Reconvert affected non-square acquisitions from the source
 DICOM into a new H5 file.
 
+For Siemens multiframe exports missing a series description or protocol name,
+the fallback recognizes `3d1r3` and `3d1r4` in `PulseSequenceName`. It groups
+T1 magnitude and VELOCITY phase images by their referenced series. Verify
+velocity polarity if de-identification removed the private encoding labels.
+
 This script currently supports the majority of 4D flow DICOM formats from Siemens, Philips, GE, and UIH.

@@ -714,7 +714,7 @@ def check_file_core(file, manuf):
                     image_type = ds.ImageType
                     sequence_name = ds.PulseSequenceName
                     complex_image_component = ds.ComplexImageComponent
-                    if "3d1r4" in sequence_name:
+                    if "3d1r3" in sequence_name or "3d1r4" in sequence_name:
                         if image_type[2] == "VELOCITY" and "PHASE" in complex_image_component:
                             return file, get_referenced_series_uid(ds, 1), group_dcm
                         if image_type[2] == "T1":
