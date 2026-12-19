@@ -71,4 +71,19 @@ the fallback recognizes `3d1r3` and `3d1r4` in `PulseSequenceName`. It groups
 T1 magnitude and VELOCITY phase images by their referenced series. Verify
 velocity polarity if de-identification removed the private encoding labels.
 
-This script currently supports the majority of 4D flow DICOM formats from Siemens, Philips, GE, and UIH.
+### Neusoft (NMS) FlowQuant
+
+Supply the directory containing all four classic single-frame sets. The
+converter groups them by frame of reference and acquisition number. It keeps
+the stored magnitude and assembles the three signed phase differences using
+private slice and cardiac indices `(5601,1110)` and `(5601,1118)`. The slice
+spacing comes from patient positions. Each channel must cover the full
+declared slice × phase grid exactly once after SOP deduplication.
+
+Velocity in cm/s is `(pixel * scale + offset) * VENC / pi`. NMS stores the
+scale and offset in `(5601,1200/1201)` and VENC in `(5601,1150)`. The
+converter preserves the direction in `(5601,1152)`. If it is absent, SETs
+2, 3 and 4 in `(5601,1122)` default to `RL`, `AP` and `FH` respectively.
+Check polarity against a known flow direction before quantitative analysis.
+
+Other supported vendors include Siemens, Philips, GE, and UIH.

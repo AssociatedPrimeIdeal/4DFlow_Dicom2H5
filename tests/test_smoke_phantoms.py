@@ -1,11 +1,68 @@
+import tempfile
 import unittest
+from pathlib import Path
 from unittest.mock import patch
 
 import numpy as np
 
-from pydicom.dataset import Dataset
+from pydicom.dataset import Dataset, FileMetaDataset
+from pydicom.uid import ExplicitVRLittleEndian, MRImageStorage, generate_uid
 
-from dicom2h5.converter import check_file_core, get_resolution_from_ds
+from dicom2h5.converter import check_file_core, derive_spatial_metadata, get_flow_data, get_resolution_from_ds
+
+
+class NmsFlowPhantom(unittest.TestCase):
+    def test_private_frame_order_signed_scaling_and_set_fallback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            paths = []
+            for channel, label in enumerate((None, "LR", None, "FH"), 1):
+                for z in (2, 1):
+                    for t in (2, 1):
+                        ds = Dataset()
+                        ds.file_meta = FileMetaDataset()
+                        ds.file_meta.TransferSyntaxUID = ExplicitVRLittleEndian
+                        ds.SOPClassUID, ds.SOPInstanceUID = MRImageStorage, generate_uid()
+                        ds.Manufacturer, ds.FrameOfReferenceUID, ds.AcquisitionNumber = "NMS", "1.2.3", 4
+                        ds.PixelSpacing, ds.SliceThickness = [1.2, 1.3], 3
+                        ds.ImageOrientationPatient = [0, 1, 0, 0, 0, -1]
+                        ds.ImagePositionPatient = [2 * z, 0, 0]
+                        ds.TriggerTime, ds.TemporalPositionIdentifier, ds.HeartRate = 0, 1, 60
+                        ds.Rows, ds.Columns, ds.SamplesPerPixel = 2, 3, 1
+                        ds.PhotometricInterpretation = "MONOCHROME2"
+                        ds.BitsStored = ds.BitsAllocated = 16
+                        ds.HighBit, ds.PixelRepresentation = 15, int(channel != 1)
+                        ds.add_new((0x5601, 0x1060), "UT", "PCA_MAG" if channel == 1 else "PCA_PHASE_DIFF")
+                        for tag, value in ((0x1108, 2), (0x1110, z), (0x1116, 2), (0x1118, t),
+                                           (0x1120, 4), (0x1122, channel)):
+                            ds.add_new((0x5601, tag), "IS", value)
+                        if label:
+                            ds.add_new((0x5601, 0x1152), "CS", label)
+                        if channel != 1:
+                            ds.add_new((0x5601, 0x1150), "DS", 200)
+                            ds.add_new((0x5601, 0x1200), "DS", 0.002)
+                            ds.add_new((0x5601, 0x1201), "DS", 0.1)
+                        value = 10*z + t if channel == 1 else -100*channel + 10*z + t
+                        ds.PixelData = np.full((2, 3), value, dtype="<i2").tobytes()
+                        path = str(Path(directory) / f"{channel}-{z}-{t}.dcm")
+                        ds.save_as(path, enforce_file_format=True)
+                        paths.append(path)
+            self.assertEqual(check_file_core(paths[0], "NMS"), (paths[0], "1.2.3#4", 0))
+            data, rr, spacing, venc, meta = get_flow_data(paths, "NMS", 0, return_metadata=True)
+            self.assertEqual(data.shape, (2, 3, 2, 2, 4))
+            self.assertEqual((rr, spacing, venc), (1000., (1.2, 1.3, 2.), [200.] * 3))
+            self.assertEqual(meta["VENCOrder"], ["LR", "AP", "FH"])
+            self.assertEqual(meta["VelocityDirectionPolarityKnown"], [True, False, True])
+            self.assertIn("fallback", meta["VelocityDirectionSource"][1])
+            np.testing.assert_array_equal(data[0, 0, :, :, 0], [[11, 12], [21, 22]])
+            expected = (np.array([-179, -279, -379]) * .002 + .1) * 200 / np.pi
+            np.testing.assert_allclose(data[0, 0, 1, 0, 1:], expected, rtol=1e-6)
+            spatial = derive_spatial_metadata(paths)
+            self.assertEqual(spatial["SpatialOrder"], ("HF", "AP", "RL"))
+            np.testing.assert_array_equal(spatial["Origin"], [2., 0., 0.])
+            with self.assertRaisesRegex(ValueError, "Incomplete NMS"):
+                get_flow_data(paths[:-1], "NMS", 0)
+            with self.assertRaisesRegex(ValueError, "duplicate"):
+                get_flow_data(paths + paths[:1], "NMS", 0)
 
 
 class SiemensMultiframeTest(unittest.TestCase):

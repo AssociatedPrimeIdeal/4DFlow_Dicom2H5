@@ -64,6 +64,16 @@ def check_manufacturer(dcm_files):
     return None
 
 
+def is_nms(manufacturer):
+    name = str(manufacturer).strip().lower()
+    return name == "nms" or "neusoft" in name
+
+
+def _nms_value(ds, element, default=None):
+    field = ds.get((0x5601, element))
+    return field.value if field is not None and field.value is not None else default
+
+
 def get_image_orientation_patient(ds):
     if hasattr(ds, "ImageOrientationPatient") and ds.ImageOrientationPatient is not None:
         return np.array(ds.ImageOrientationPatient, dtype=np.float32)
@@ -172,14 +182,17 @@ def _uses_philips_classic_flow_slice_number(header):
 def derive_spatial_metadata(files):
     """Derive stored-array spatial labels and geometry from DICOM headers."""
     headers = []
+    nms = False
     for index, filename in enumerate(files):
-        # Philips classic flow slices follow private (2001,100A), not SliceLocation.
-        # Read the whole selected group to find its actual first stored slice.
-        # All other sequence branches retain the historical sampling behavior.
-        if index >= 256 and not (headers and _uses_philips_classic_flow_slice_number(headers[0])):
+        # Private slice numbers need the actual endpoints, regardless of file order.
+        if index >= 256 and not nms and not (headers and _uses_philips_classic_flow_slice_number(headers[0])):
             break
         try:
-            headers.append(pydicom.dcmread(filename, stop_before_pixels=True, force=True))
+            tags = ["ImagePositionPatient", (0x5601, 0x1110)] if nms else None
+            header = pydicom.dcmread(filename, stop_before_pixels=True, force=True, specific_tags=tags)
+            if not headers:
+                nms = is_nms(getattr(header, "Manufacturer", ""))
+            headers.append(header)
         except Exception:
             continue
 
@@ -225,7 +238,12 @@ def derive_spatial_metadata(files):
             continue
         point = np.asarray(position, dtype=np.float64).reshape(3)
         try:
-            location = float(header[(0x2001, 0x100A)].value) if use_philips_slice_number else float(getattr(header, "SliceLocation"))
+            if nms:
+                location = float(_nms_value(header, 0x1110))
+            elif use_philips_slice_number:
+                location = float(header[(0x2001, 0x100A)].value)
+            else:
+                location = float(header.SliceLocation)
             if not np.isfinite(location):
                 raise ValueError
         except (AttributeError, TypeError, ValueError):
@@ -683,8 +701,89 @@ def make_record(
     }
 
 
+_NMS_SET_DIRECTIONS = {2: "RL", 3: "AP", 4: "FH"}
+
+
+def _nms_record(ds):
+    # Classic FlowQuant exports repeat TriggerTime=0 and TemporalPositionIdentifier=1.
+    # The private SPE and PHA indices are one-based within each SET.
+    try:
+        shape = (int(_nms_value(ds, 0x1108)), int(_nms_value(ds, 0x1116)))
+        z, t = int(_nms_value(ds, 0x1110)), int(_nms_value(ds, 0x1118))
+        position = tuple(float(v) for v in ds.ImagePositionPatient)
+        spacing = tuple(float(v) for v in ds.PixelSpacing)
+        orientation = tuple(float(v) for v in ds.ImageOrientationPatient)
+    except (AttributeError, TypeError, ValueError) as exc:
+        raise ValueError("NMS frame lacks slice, cardiac phase or patient geometry") from exc
+    if not (1 <= z <= shape[0] and 1 <= t <= shape[1]):
+        raise ValueError("NMS slice or phase outside the declared range")
+    if (len(position) != 3 or len(orientation) != 6 or len(spacing) != 2 or min(spacing) <= 0
+            or not np.isfinite(position + orientation + spacing).all()):
+        raise ValueError("Invalid NMS patient geometry")
+
+    pixels = ds.pixel_array
+    if pixels.ndim != 2:
+        raise ValueError("Expected a single NMS image per file")
+    axis, venc, label, source = 0, None, None, None
+    inferred = False
+    if _nms_value(ds, 0x1060) == "PCA_PHASE_DIFF":
+        label = str(_nms_value(ds, 0x1152, "")).strip().upper()
+        source = "NMS (5601,1152)"
+        if not label:
+            inferred = True
+            label = _NMS_SET_DIRECTIONS.get(int(_nms_value(ds, 0x1122, 0)))
+            source = "NMS SET fallback (5601,1122)"
+        axis = axis_name_to_nv(normalize_axis_name(label))
+        if not axis:
+            raise ValueError("Unknown NMS velocity direction or SET")
+        venc = float(_nms_value(ds, 0x1150, np.nan))
+        slope = float(_nms_value(ds, 0x1200, np.nan))
+        offset = float(_nms_value(ds, 0x1201, 0))
+        if not np.isfinite([venc, slope, offset]).all() or venc <= 0 or slope == 0:
+            raise ValueError("NMS phase difference needs a valid VENC and phase scale")
+        # Signed pixels encode a phase difference in radians, not a velocity.
+        pixels = (pixels.astype(np.float32) * slope + offset) * (venc / np.pi)
+    record = make_record(axis, venc, pixels, extract_rr_interval(ds), spacing, orientation,
+                         z, t, label, source)
+    record.update(nms_shape=shape, position=position, direction_inferred=inferred)
+    return record
+
+
+def _validate_nms_grid(records):
+    """Reject missing or colliding frames before the generic zero-filled stack."""
+    first = records[0]
+    nz, nt = first["nms_shape"]
+    channels, positions, seen = {}, {}, set()
+    for rec in records:
+        z, t, axis = rec["slice"], rec["time"], rec["axis"]
+        if (rec["nms_shape"] != (nz, nt) or rec["resolution"] != first["resolution"]
+                or rec["orientation"] != first["orientation"]
+                or rec["data"].shape != first["data"].shape
+                or positions.setdefault(z, rec["position"]) != rec["position"]):
+            raise ValueError("NMS frames do not share one spatial and temporal grid")
+        channel = (rec["venc"], rec["direction_label"])
+        if channels.setdefault(axis, channel) != channel or (axis, z, t) in seen:
+            raise ValueError("Conflicting NMS velocity channel or duplicate slice/phase")
+        seen.add((axis, z, t))
+    if set(channels) != {0, 1, 2, 3} or len(seen) != 4 * nz * nt or nz < 2 or nt < 2:
+        raise ValueError("Incomplete NMS 4D flow acquisition")
+    points = np.asarray([positions[i] for i in range(1, nz + 1)])
+    step = (points[-1] - points[0]) / (nz - 1)
+    if np.linalg.norm(step) == 0 or not np.allclose(
+            points, points[0] + np.arange(nz)[:, None] * step, atol=0.01, rtol=0):
+        raise ValueError("Irregular NMS slice positions")
+    return (*first["resolution"], float(np.linalg.norm(step)))
+
+
 def check_file_core(file, manuf):
     try:
+        if is_nms(manuf):
+            ds = pydicom.dcmread(file, stop_before_pixels=True)
+            if (is_nms(ds.Manufacturer) and int(getattr(ds, "NumberOfFrames", 1)) == 1
+                    and _nms_value(ds, 0x1060) in ("PCA_MAG", "PCA_PHASE_DIFF")
+                    and int(_nms_value(ds, 0x1120, 0)) == 4):
+                return file, f"{ds.FrameOfReferenceUID}#{ds.AcquisitionNumber}", 0
+            return None
         ds = pydicom.dcmread(file)
         data_array = ds.pixel_array
         if len(data_array.shape) == 3:
@@ -883,6 +982,8 @@ def deduplicate_flow_files(flow_dcm_files):
 
 def check_flow_file_core(file, manuf):
     ds = pydicom.dcmread(file)
+    if is_nms(manuf):
+        return _nms_record(ds)
     data_array = ds.pixel_array
     rr_interval = extract_rr_interval(ds)
     resolution = get_resolution_from_ds(ds)
@@ -1260,6 +1361,7 @@ def get_flow_data(flow_dcm_files, manuf, group_dcm, return_metadata=False):
         "direction_labels": {},
         "direction_sources": {},
     }
+    inferred_directions = {}
 
     if group_dcm == 0:
         with ProcessPoolExecutor(max_workers=_pool_workers(len(flow_dcm_files))) as executor:
@@ -1269,7 +1371,14 @@ def get_flow_data(flow_dcm_files, manuf, group_dcm, return_metadata=False):
                     total=len(flow_dcm_files),
                 )
             )
+        if is_nms(manuf):
+            resolution = _validate_nms_grid(records)
+            for record in records:
+                record["resolution"] = resolution
+                if record["direction_inferred"]:
+                    inferred_directions[record["channel_key"]] = record["direction_source"]
         channel_arrays = build_single_frame_channels(records, metadata)
+        metadata["direction_sources"].update(inferred_directions)
     elif group_dcm == 1:
         with ProcessPoolExecutor(max_workers=_pool_workers(len(flow_dcm_files))) as executor:
             records = list(
@@ -1321,7 +1430,7 @@ def get_flow_data(flow_dcm_files, manuf, group_dcm, return_metadata=False):
         "VENCOrder": direction_labels,
         "VelocityDirectionsLPS": np.asarray(direction_vectors, dtype=np.float32),
         "VelocityDirectionPolarityKnown": [
-            bool(key in metadata["direction_labels"])
+            key in metadata["direction_labels"] and key not in inferred_directions
             for key in ordered_keys
             if key != MAGNITUDE_KEY
         ],
@@ -1442,6 +1551,8 @@ def convert_dicom_to_h5(dicom_path, data_save_path, *, dicom_files=None, case_id
                 except (ValueError, KeyError, IndexError) as exc:
                     print(f"Skipping invalid assembled group {key}: {exc}")
 
+        if is_nms(manuf) and not len(h5_file):
+            raise ValueError("No complete NMS 4D flow acquisition found.")
     return data_save_path
 
 
